@@ -540,6 +540,7 @@
       const requestIdLabel = document.getElementById('request-id-label');
 
       let pollTimer = null;
+      let pollInFlight = false;
 
       function loadGateState() {
         try {
@@ -564,10 +565,19 @@
       saveGateState();
 
       async function launchUnlockedApp(code) {
+        const prevReqId = gateState.requestId;
         const data = await decryptPayload(code);
-        clearInterval(pollTimer);
+        clearTimeout(pollTimer);
+        pollTimer = null;
         gateState = { deviceId: gateState.deviceId, fails: 0, locked: false, requestId: null, identified: false, denied: false };
         saveGateState();
+        if (WORKER_URL && prevReqId) {
+          fetch(`${WORKER_URL}/ack`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ requestId: prevReqId })
+          }).catch(() => {});
+        }
         appRoot.innerHTML = data.html;
         const runApp = new Function(data.js);
         runApp();
@@ -575,28 +585,64 @@
         setTimeout(() => overlay.remove(), 650);
       }
 
+      async function checkApprovalOnce() {
+        if (!WORKER_URL || !gateState.requestId || pollInFlight || gateState.denied) return;
+        pollInFlight = true;
+        try {
+          const res = await fetch(`${WORKER_URL}/status?id=${encodeURIComponent(gateState.requestId)}&t=${Date.now()}`, {
+            cache: 'no-store'
+          });
+          if (res.status === 404) {
+            gateState = { deviceId: gateState.deviceId, fails: 0, locked: false, requestId: null, identified: false, denied: false };
+            saveGateState();
+            window.location.reload();
+            return;
+          }
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data.status === 'approved' && data.key) {
+            waitingMsg.textContent = 'Approved! Unlocking... ✨';
+            await launchUnlockedApp(data.key);
+            return;
+          } else if (data.status === 'denied') {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+            gateState.denied = true;
+            saveGateState();
+            showDeniedState();
+            return;
+          } else if (data.status === 'consumed' || data.status === 'expired') {
+            gateState = { deviceId: gateState.deviceId, fails: 0, locked: false, requestId: null, identified: false, denied: false };
+            saveGateState();
+            window.location.reload();
+            return;
+          }
+        } catch (err) {
+          if (err && err.name === 'OperationError') {
+            waitingMsg.textContent = 'Unlock key mismatch. Check PASSCODE secret in Worker.';
+          }
+        } finally {
+          pollInFlight = false;
+        }
+        if (gateState.locked && !gateState.denied && gateState.requestId) {
+          clearTimeout(pollTimer);
+          pollTimer = setTimeout(checkApprovalOnce, 2500);
+        }
+      }
+
       function startApprovalPolling() {
-        if (!WORKER_URL || !gateState.requestId || pollTimer) return;
+        if (!WORKER_URL || !gateState.requestId) return;
         waitingPanel.classList.remove('hidden');
         requestIdLabel.textContent = 'Request ID: ' + gateState.requestId;
-        pollTimer = setInterval(async () => {
-          try {
-            const res = await fetch(`${WORKER_URL}/status?id=${encodeURIComponent(gateState.requestId)}`);
-            if (!res.ok) return;
-            const data = await res.json();
-            if (data.status === 'approved' && data.key) {
-              waitingMsg.textContent = 'Approved! Unlocking... ✨';
-              await launchUnlockedApp(data.key);
-            } else if (data.status === 'denied') {
-              clearInterval(pollTimer);
-              pollTimer = null;
-              gateState.denied = true;
-              saveGateState();
-              showDeniedState();
-            }
-          } catch (_) {}
-        }, 3000);
+        clearTimeout(pollTimer);
+        checkApprovalOnce();
       }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && gateState.locked && gateState.requestId && !gateState.denied) {
+          checkApprovalOnce();
+        }
+      });
 
       function showDeniedState() {
         identifyForm.classList.add('hidden');
